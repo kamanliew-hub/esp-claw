@@ -38,10 +38,10 @@ static c2d_premul_t fade(c2d_premul_t c, uint32_t opacity)
 esp_err_t c2d_image_layout(const canvas2d_image_t *image, int *bpp, size_t *stride)
 {
     if (!image || !image->pixels || image->width <= 0 || image->height <= 0 ||
-            image->format < CANVAS2D_IMAGE_RGB565 || image->format > CANVAS2D_IMAGE_ARGB8888) {
+            image->format < CANVAS2D_IMAGE_RGB565 || image->format > CANVAS2D_IMAGE_RGBA8888) {
         return ESP_ERR_INVALID_ARG;
     }
-    *bpp = image->format == CANVAS2D_IMAGE_RGB565 ? 2 : image->format == CANVAS2D_IMAGE_ARGB8888 ? 4 : 3;
+    *bpp = image->format == CANVAS2D_IMAGE_RGB565 ? 2 : image->format >= CANVAS2D_IMAGE_ARGB8888 ? 4 : 3;
     if ((size_t)image->width > SIZE_MAX / (size_t)(*bpp)) {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -405,7 +405,7 @@ static inline __attribute__((always_inline)) void transform_row(canvas2d_handle_
 }
 
 /* Float sampling for steps or sources too large for the fixed-point loops. */
-static void sample_row(canvas2d_handle_t handle, const sampler_t *s, const sample_row_t *row, uint8_t *dst, int count)
+static C2D_HOT_O2 void sample_row(canvas2d_handle_t handle, const sampler_t *s, const sample_row_t *row, uint8_t *dst, int count)
 {
     transform_row(handle, s, s->format, row, dst, count);
 }
@@ -537,7 +537,7 @@ static inline __attribute__((always_inline)) uint32_t lerp565_swar(uint32_t a, u
  * Fast axis-aligned opaque RGB565->RGB565 bilinear row. Interior pixels stay in RGB565 SWAR and reuse vertical
  * blends across consecutive target pixels; outer 1-pixel border falls back to packed_bilinear for exact edge fade.
  */
-static void smooth_565_row(const sampler_t *s, const fixed_row_t *row, uint8_t *dst, int count)
+static C2D_HOT_O2 void smooth_565_row(const sampler_t *s, const fixed_row_t *row, uint8_t *dst, int count)
 {
     int32_t va = row->v - FIXED_ONE / 2;
     int sy = va >> 16;

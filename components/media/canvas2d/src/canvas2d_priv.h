@@ -20,6 +20,13 @@
 #define C2D_PI 3.14159265f
 #define C2D_TWO_PI 6.2831853f
 
+/* Keep -Os across canvas2d and promote only inner raster loops to -O2. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define C2D_HOT_O2 __attribute__((optimize("O2")))
+#else
+#define C2D_HOT_O2
+#endif
+
 typedef struct {
     canvas2d_affine_t m;                    /* user coordinates to device pixels */
     int clip_x0, clip_y0, clip_x1, clip_y1; /* exclusive right/bottom, in pixels */
@@ -247,6 +254,12 @@ static inline c2d_premul_t c2d_read_pixel(const uint8_t *p, canvas2d_image_forma
         c.r = (uint8_t)((r << 3) | (r >> 2));
         c.g = (uint8_t)((g << 2) | (g >> 4));
         c.b = (uint8_t)((b << 3) | (b >> 2));
+    } else if (format == CANVAS2D_IMAGE_RGBA8888) {
+        // Premultiply before interpolation so hidden colors cannot bleed across edges.
+        c.a = p[3];
+        c.r = c2d_mul255(p[0], c.a);
+        c.g = c2d_mul255(p[1], c.a);
+        c.b = c2d_mul255(p[2], c.a);
     } else if (format == CANVAS2D_IMAGE_RGB888) {
         c.r = p[0];
         c.g = p[1];
@@ -308,6 +321,10 @@ void c2d_raster_reset(canvas2d_handle_t c);
 esp_err_t c2d_raster_edge(canvas2d_handle_t c, float x0, float y0, float x1, float y1);
 esp_err_t c2d_raster_polygon(canvas2d_handle_t c, const float *xy, size_t count);
 void c2d_raster_fill(canvas2d_handle_t c, const c2d_blitter_t *b);
+esp_err_t c2d_raster_clip_edge(c2d_edge_t **edges, size_t *count, size_t *capacity,
+                               float left, float top, float right, float bottom,
+                               float x0, float y0, float x1, float y1);
+esp_err_t c2d_raster_alpha(c2d_edge_t *edges, size_t count, int width, int height, uint8_t *alpha);
 
 /*
  * Outline builder for rotating or non-uniform transforms: contours in user coordinates become device edges.
