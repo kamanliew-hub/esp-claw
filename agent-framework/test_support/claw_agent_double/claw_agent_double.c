@@ -21,7 +21,7 @@
 #define DOUBLE_SKILL_ID     "demo"
 #define DOUBLE_SKILL_ID_MAX 63
 #define DOUBLE_HISTORY_LIMIT 50
-#define DOUBLE_EMPTY_HISTORY "{\"messages\":[],\"total\":0,\"run_state\":\"idle\"}"
+#define DOUBLE_EMPTY_HISTORY "{\"messages\":[],\"total\":0,\"has_more\":false,\"next_before\":1,\"run_state\":\"idle\"}"
 
 typedef struct double_event_t {
     claw_agent_event_t event;
@@ -194,9 +194,15 @@ void claw_agent_double_emit(uint32_t id, claw_agent_event_kind_t kind, uint32_t 
     claw_agent_double_enqueue(id, &event);
 }
 
-esp_err_t __wrap_claw_agent_session_input_begin(uint32_t id, uint32_t request, const char *text, uint64_t *out)
+esp_err_t __wrap_claw_agent_session_input_begin(uint32_t id, claw_agent_input_mode_t mode,
+                                                uint32_t request, const char *text, uint64_t *out)
 {
-    assert(id && text);
+    assert(id && text && out);
+    if ((mode == CLAW_AGENT_INPUT_RESPOND && !request) ||
+            ((mode == CLAW_AGENT_INPUT_APPEND || mode == CLAW_AGENT_INPUT_INTERRUPT) && request) ||
+            (mode != CLAW_AGENT_INPUT_APPEND && mode != CLAW_AGENT_INPUT_INTERRUPT && mode != CLAW_AGENT_INPUT_RESPOND)) {
+        return ESP_ERR_INVALID_ARG;
+    }
     if (atomic_load(&claw_agent_double.fail_submit)) {
         return ESP_FAIL;
     }
@@ -379,10 +385,14 @@ esp_err_t __wrap_claw_agent_session_receive(uint32_t id, claw_agent_event_t *out
 }
 
 // Every live Session has an empty, idle history.
-esp_err_t __wrap_claw_agent_session_read_history(uint32_t id, size_t before, size_t limit, char *buffer, size_t size)
+static const char *history_document(void)
 {
-    (void)before;
-    if (!id || !buffer || !size || !limit || limit > DOUBLE_HISTORY_LIMIT) {
+    return claw_agent_double.history_json ? claw_agent_double.history_json : DOUBLE_EMPTY_HISTORY;
+}
+
+static esp_err_t check_history(uint32_t id, size_t limit, size_t size, const char *doc)
+{
+    if (!id || !size || !limit || limit > DOUBLE_HISTORY_LIMIT) {
         return ESP_ERR_INVALID_ARG;
     }
     atomic_fetch_add(&claw_agent_double.history_reads, 1);
@@ -393,11 +403,28 @@ esp_err_t __wrap_claw_agent_session_read_history(uint32_t id, size_t before, siz
     if (!live) {
         return ESP_ERR_NOT_FOUND;
     }
-    if (size < atomic_load(&claw_agent_double.history_min_bytes)) {
+    if (size < atomic_load(&claw_agent_double.history_min_bytes) || size <= strlen(doc)) {
         return ESP_ERR_INVALID_SIZE;
     }
-    const char *document = claw_agent_double.history_json ? claw_agent_double.history_json : DOUBLE_EMPTY_HISTORY;
-    return snprintf(buffer, size, "%s", document) < (int)size ? ESP_OK : ESP_ERR_INVALID_SIZE;
+    return ESP_OK;
+}
+
+esp_err_t __wrap_claw_agent_session_read_history(uint32_t id, size_t before, size_t limit, size_t max_size,
+                                                 char **out)
+{
+    (void)before;
+    if (!out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const char *doc = history_document();
+    esp_err_t err = check_history(id, limit, max_size, doc);
+    *out = err == ESP_OK ? copy(doc) : NULL;
+    return err;
+}
+
+void __wrap_claw_agent_history_free(char *page)
+{
+    release(page);
 }
 
 void __wrap_claw_agent_event_free(claw_agent_event_t *event)

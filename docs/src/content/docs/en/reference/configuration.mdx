@@ -27,7 +27,7 @@ Fields, defaults, capacities, and validation live per component in <LinkToSource
 
 | Domain | Apply Behavior |
 | --- | --- |
-| `wifi` | Tests the new STA connection before saving; keeps prior AP during test and restores on 20 s failure |
+| `wifi` | Initial setup saves STA credentials before connecting. The device retries after 10 seconds if driver setup fails, the connection drops, or no IP arrives within 20 seconds. Switching networks keeps the existing hotspot during the test and saves new credentials after getting an IP. After a 20-second timeout, the device restores the previous settings and reconnects in the background. |
 | `llm` | Applies on the next Agent iteration; in-flight calls retain their original snapshot |
 | `image_gen` | Applies on the next image generation call; in-flight tasks retain their original snapshot |
 | `im.telegram`, `im.qq`, `im.feishu`, `im.wechat` | Updates channels independently; disabling frees backend resources |
@@ -58,7 +58,7 @@ curl -H 'Content-Type: application/json' -d '{"theme_id":"reef","_revisions":{"s
 ```
 
 - `202` means accepted only; poll `/api/config/operations` until `done: true` and inspect `ok` and per-component states (`applied`, `applying`, `requires_restart`, `saved`, `failed`, `unavailable`).
-- Multi-component updates run sequentially and stop on the first failure; failed runtime updates retain the prior record and attempt rollback. Corrupt component records leave other settings readable until replaced or restored.
+- Multi-component updates run sequentially and stop on the first failure. Except during initial Wi‑Fi setup, failed runtime updates retain the prior record and attempt rollback. Corrupt component records leave other settings readable until replaced or restored.
 
 ## Custom Desktop Themes
 
@@ -116,6 +116,7 @@ Set via `idf.py menuconfig` → `(Top)` → `App Config` and `IM Backends` (requ
 | `APP_ENABLE_CLI`, `APP_EVENT_ROUTER`, `APP_SCHEDULER`, `APP_TIME_SYNC`, `APP_MCP_SERVER` | Toggle serial Console, Event Router, Scheduler, time sync, and MCP server |
 | `APP_MCP_DEVELOPMENT`, `APP_MCP_STACK_PSRAM` | Enable LAN MCP dev tools; place the 12 KiB MCP HTTP stack in PSRAM |
 | `APP_LUA_MODULE_*`, `APP_LUA_DRIVER_*` | Select Lua modules and hardware drivers compiled into firmware |
+| `APP_LUA_EXEC_YIELD_MS` | Default `lua_exec` foreground wait before yielding a running job ID (ms, default `10000`; `0` disables auto-yield) |
 | `CLAW_LUA_LOG_BYTES`, `CLAW_LUA_CONSOLE_OUTPUT`, `CLAW_LUA_NATIVE_RESERVE_BYTES` | Job log ring capacity, serial log mirroring, and native buffer reserve (512 KiB default on PSRAM boards) |
 | `CLAW_IM_*` | Select compiled IM backends (QQ, Feishu, Telegram, WeChat, Local/Web IM) |
 | `APP_HTTP_TASK_STACK`, `APP_HTTP_MAX_CLIENTS`, `APP_HTTP_WS_CLIENTS`, `HTTP_MAX_UPLOAD_SIZE` | Web Console HTTP stack (12288 B default), client limits (6 / 2 WS), and upload cap |

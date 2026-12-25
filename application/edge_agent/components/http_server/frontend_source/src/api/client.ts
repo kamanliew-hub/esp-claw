@@ -18,7 +18,7 @@ export type ConfigComponentStatus = {
   state: 'applied' | 'applying' | 'saved' | 'requires_restart' | 'failed' | 'unavailable';
   error: string;
 };
-export type ConfigMeta = { providers: ConfigComponentStatus[] };
+export type ConfigMeta = { providers: ConfigComponentStatus[]; pending_operation_id?: number };
 export type ConfigResponse = Partial<AppConfig> & { _meta: ConfigMeta };
 export type ConfigOperation = {
   operation_id: number;
@@ -75,6 +75,7 @@ export type StatusInfo = {
   wifi_connected: boolean;
   ip: string;
   sta_ssid?: string;
+  sta_error?: string;
   /** dBm, 0 while disconnected. */
   sta_rssi?: number;
   ap_active: boolean;
@@ -173,15 +174,16 @@ export function fetchStatus(signal?: AbortSignal, options?: { fresh?: boolean })
 }
 
 /** Fetch a subset of the configuration, filtered by group names. */
-export function fetchConfigGroups(groups: ConfigGroup[] | 'all') {
+export function fetchConfigGroups(groups: ConfigGroup[] | 'all', signal?: AbortSignal) {
+  const reqSignal = signal ?? AbortSignal.timeout(10000);
   if (groups === 'all') {
-    return request<ConfigResponse>('/api/config', { signal: AbortSignal.timeout(10000) }, 'Failed to load config');
+    return request<ConfigResponse>('/api/config', { signal: reqSignal }, 'Failed to load config');
   }
   if (groups.length === 0) {
     return Promise.resolve({ _meta: { providers: [] } } as ConfigResponse);
   }
   const qs = 'groups=' + encodeURIComponent(groups.join(','));
-  return request<ConfigResponse>('/api/config?' + qs, { signal: AbortSignal.timeout(10000) }, 'Failed to load config');
+  return request<ConfigResponse>('/api/config?' + qs, { signal: reqSignal }, 'Failed to load config');
 }
 
 /** Fetch individual named fields (advanced). */
@@ -220,8 +222,12 @@ export async function fetchFileList(path: string, signal?: AbortSignal) {
   }
 }
 
-export async function fetchFileContent(path: string, options: { allowMissing?: boolean } = {}) {
-  const response = await fetch('/files' + path, { cache: 'no-store' });
+export function fileUrl(path: string) {
+  return '/files' + path.split('/').map(encodeURIComponent).join('/');
+}
+
+export async function fetchFileContent(path: string, options: { allowMissing?: boolean; signal?: AbortSignal } = {}) {
+  const response = await fetch(fileUrl(path), { cache: 'no-store', signal: options.signal });
   if (!response.ok) {
     if (options.allowMissing && response.status === 404) {
       return { content: '', missing: true };
@@ -433,7 +439,7 @@ export async function downloadFolderTar(
 
   for (const [i, f] of files.entries()) {
     signal?.throwIfAborted();
-    const resp = await fetch('/files' + f.path, { cache: 'no-store', signal });
+    const resp = await fetch(fileUrl(f.path), { cache: 'no-store', signal });
     if (!resp.ok) throw new Error(`Failed to download ${f.path}`);
     const content: BlobBytes = new Uint8Array(await resp.arrayBuffer());
 

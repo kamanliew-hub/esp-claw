@@ -13,6 +13,14 @@ menu "App Config"
         help
             Emit bounded diagnostic markers without tool arguments or results.
 
+    config APP_LUA_EXEC_YIELD_MS
+        int "Default lua_exec foreground wait before yielding a running job ID (ms)"
+        range 0 3600000
+        default 10000
+        help
+            Zero waits for completion unless the caller passes yield_time_ms.
+            Active operation approvals suppress yielding until resolved.
+
     config APP_SYSTEM_UI_ENABLE
         bool "LVGL system UI runtime"
         depends on ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
@@ -29,6 +37,14 @@ menu "App Config"
     config APP_SYSTEM_UI_MONOCHROME
         bool
         default y if ESP_BOARD_WAVESHARE_ESP32_S3_RLCD_4_2
+
+    config APP_FS_REQUIRE_BOARD_STORAGE
+        bool "Require board-managed DATA storage"
+        default n
+        help
+            Fail startup when Board Manager does not expose a board-managed DATA
+            storage volume instead of falling back to an SD card or NOR flash
+            storage partition.
 
     config APP_TIME_SYNC
         bool "Enable system time synchronization service"
@@ -337,6 +353,7 @@ menu "Lua Modules"
     config APP_LUA_MODULE_LVGL
         bool "Enable LVGL Lua module"
         default y
+        select LV_USE_QRCODE
 
     config APP_LUA_MODULE_MAGNETOMETER
         bool "Enable magnetometer Lua module"
