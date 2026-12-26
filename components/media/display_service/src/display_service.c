@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "display_service.h"
+#include "display_service_input.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -22,7 +23,7 @@
 #include "freertos/semphr.h"
 #include "sdkconfig.h"
 
-#if defined(CONFIG_DISPLAY_SERVICE_RAW_TE_GPIO) && CONFIG_DISPLAY_SERVICE_RAW_TE_GPIO >= 0
+#if defined(CONFIG_DISPLAY_SERVICE_RAW_TE_SYNC) && CONFIG_DISPLAY_SERVICE_RAW_TE_SYNC && defined(CONFIG_DISPLAY_SERVICE_TE_GPIO) && CONFIG_DISPLAY_SERVICE_TE_GPIO >= 0
 #define DISPLAY_SERVICE_RAW_TE_ENABLED 1
 #include "display_service_raw_te.h"
 #else
@@ -36,7 +37,15 @@
 
 static const char *TAG = "display_service";
 
+#ifdef CONFIG_DISPLAY_SERVICE_DEFAULT_BUFFER_LINES
+#define DISPLAY_SERVICE_DEFAULT_BUFFER_LINES CONFIG_DISPLAY_SERVICE_DEFAULT_BUFFER_LINES
+#else
 #define DISPLAY_SERVICE_DEFAULT_BUFFER_LINES 40
+#endif
+#define DISPLAY_SERVICE_INTERNAL_DRAW_BUF_MAX_TOTAL_BYTES (64U * 1024U)
+#define DISPLAY_SERVICE_INTERNAL_DMA_HEADROOM_BYTES (64U * 1024U)
+#define DISPLAY_SERVICE_DRAW_BUF_ALIGN_BYTES 128U
+#define DISPLAY_SERVICE_DRAW_BUF_LARGEST_MARGIN_BYTES 4096U
 #define DISPLAY_SERVICE_DEFAULT_TICK_MS 5
 #define DISPLAY_SERVICE_DEFAULT_TASK_PERIOD_MS 10
 #define DISPLAY_SERVICE_TASK_STACK 8192
@@ -47,9 +56,6 @@ static const char *TAG = "display_service";
 #define DISPLAY_SERVICE_SCENE_OWNER_NAME_LEN DISPLAY_SERVICE_OWNER_NAME_LEN
 #define DISPLAY_SERVICE_TOUCH_OBSERVER_INDEX_MASK 0xffu
 #define DISPLAY_SERVICE_TOUCH_OBSERVER_GENERATION_MASK 0x00ffffffu
-#define DISPLAY_SERVICE_EXIT_GESTURE_EDGE_HEIGHT_PCT 3
-#define DISPLAY_SERVICE_EXIT_GESTURE_MIN_DY_PCT 30
-#define DISPLAY_SERVICE_EXIT_GESTURE_MAX_DX_PCT 15
 #define DISPLAY_SERVICE_RAW_STAGING_BYTES (32 * 1024)
 #define DISPLAY_SERVICE_RAW_STAGING_MIN_BYTES (4 * 1024)
 
@@ -125,12 +131,6 @@ struct display_service_session_t {
     display_service_session_exit_request_cb_t exit_request_cb;
     void *cleanup_user_ctx;
     char owner_name[DISPLAY_SERVICE_OWNER_NAME_LEN];
-    bool exit_gesture_tracking;
-    bool exit_gesture_cancelled;
-    bool exit_gesture_captured;
-    bool exit_request_sent;
-    int32_t exit_gesture_start_x;
-    int32_t exit_gesture_start_y;
 };
 
 typedef struct {
@@ -155,6 +155,7 @@ typedef struct {
     SemaphoreHandle_t dummy_mutex;
     const char *dummy_owner;
     display_service_touch_snapshot_t touch_snapshot;
+    display_service_input_t input;
     display_service_touch_observer_t touch_observers[DISPLAY_SERVICE_MAX_TOUCH_OBSERVERS];
     display_service_state_observer_cb_t state_observer_cb;
     void *state_observer_user_ctx;
@@ -181,6 +182,19 @@ static bool display_service_uses_panel_io(display_service_panel_interface_t ifac
            iface == DISPLAY_SERVICE_PANEL_INTERFACE_I80 ||
            iface == DISPLAY_SERVICE_PANEL_INTERFACE_PARLIO;
 }
+
+static bool display_service_uses_lvgl_te_sync(const dev_display_lcd_config_t *lcd_cfg)
+{
+#if defined(CONFIG_DISPLAY_SERVICE_LVGL_TE_SYNC) && CONFIG_DISPLAY_SERVICE_LVGL_TE_SYNC && \
+    defined(CONFIG_DISPLAY_SERVICE_TE_GPIO) && CONFIG_DISPLAY_SERVICE_TE_GPIO >= 0 && \
+    defined(CONFIG_SPIRAM) && defined(CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUB_SPI_SUPPORT)
+    return lcd_cfg != NULL && lcd_cfg->sub_type != NULL &&
+           strcmp(lcd_cfg->sub_type, ESP_BOARD_DEVICE_LCD_SUB_TYPE_SPI) == 0;
+#else
+    (void)lcd_cfg;
+    return false;
+#endif
+}
 #endif
 
 #if CONFIG_DISPLAY_SERVICE_FLUSH_WAIT_SIGNAL
@@ -195,9 +209,12 @@ typedef struct {
 
 static DRAM_ATTR display_service_flush_isr_t s_flush_isr;
 
-static bool display_service_supports_flush_signal(void)
+static bool display_service_supports_flush_signal(const dev_display_lcd_config_t *lcd_cfg)
 {
-    return s_display.io != NULL && display_service_uses_panel_io(s_display.info.panel_interface);
+    // ASYNC_FULL TE sync owns panel_io completion and drives its own worker semaphore.
+    return s_display.io != NULL &&
+           display_service_uses_panel_io(s_display.info.panel_interface) &&
+           !display_service_uses_lvgl_te_sync(lcd_cfg);
 }
 
 static bool IRAM_ATTR display_service_color_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *event, void *ctx)
@@ -299,14 +316,13 @@ static esp_err_t display_service_dummy_draw_blit(const char *owner, const displa
 static bool display_service_dummy_owner_matches(const char *owner);
 static bool display_service_session_valid_unlocked(display_service_session_handle_t session);
 
-static int32_t display_service_abs_i32(int32_t value)
+static void display_service_cancel_pointer_indevs_locked(void)
 {
-    return value < 0 ? -value : value;
-}
-
-static int32_t display_service_pct_ceil(int32_t value, int32_t pct)
-{
-    return (value * pct + 99) / 100;
+    for (lv_indev_t *indev = lv_indev_get_next(NULL); indev != NULL; indev = lv_indev_get_next(indev)) {
+        if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
+            lv_indev_wait_release(indev);
+        }
+    }
 }
 
 static struct display_service_session_t *display_service_active_exclusive_session(void)
@@ -326,54 +342,6 @@ static struct display_service_session_t *display_service_active_exclusive_sessio
         }
     }
     return NULL;
-}
-
-static bool display_service_process_exit_gesture(struct display_service_session_t *session,
-                                                 const display_service_touch_snapshot_t *snapshot,
-                                                 int32_t display_width,
-                                                 int32_t display_height)
-{
-    if (!display_service_session_valid_unlocked(session) || snapshot == NULL || display_width <= 0 || display_height <= 0) {
-        return false;
-    }
-
-    int32_t edge_height = display_service_pct_ceil(display_height, DISPLAY_SERVICE_EXIT_GESTURE_EDGE_HEIGHT_PCT);
-    int32_t min_dy = display_service_pct_ceil(display_height, DISPLAY_SERVICE_EXIT_GESTURE_MIN_DY_PCT);
-    int32_t max_dx = display_service_pct_ceil(display_width, DISPLAY_SERVICE_EXIT_GESTURE_MAX_DX_PCT);
-    bool pressed = snapshot->count > 0;
-    int32_t x = pressed ? snapshot->points[0].x : 0;
-    int32_t y = pressed ? snapshot->points[0].y : 0;
-    if (pressed && !session->exit_gesture_tracking) {
-        session->exit_gesture_tracking = true;
-        session->exit_gesture_cancelled = false;
-        session->exit_gesture_captured = false;
-        session->exit_request_sent = false;
-        session->exit_gesture_start_x = x;
-        session->exit_gesture_start_y = y;
-    }
-    if (pressed && session->exit_gesture_tracking &&
-            display_service_abs_i32(x - session->exit_gesture_start_x) > max_dx) {
-        session->exit_gesture_cancelled = true;
-    }
-    if (pressed && session->exit_gesture_tracking &&
-            !session->exit_gesture_cancelled &&
-            session->exit_gesture_start_y >= display_height - edge_height &&
-            session->exit_gesture_start_y - y >= min_dy) {
-        session->exit_gesture_captured = true;
-    }
-
-    const bool captured = session->exit_gesture_captured;
-    if (captured && !session->exit_request_sent && session->exit_request_cb != NULL) {
-        session->exit_request_sent = true;
-        ESP_LOGI(TAG, "display shell exit gesture: owner=%s", session->owner_name);
-        session->exit_request_cb(session, session->cleanup_user_ctx);
-    }
-    if (!pressed) {
-        session->exit_gesture_tracking = false;
-        session->exit_gesture_cancelled = false;
-        session->exit_gesture_captured = false;
-    }
-    return captured;
 }
 
 static bool display_service_dummy_owner_matches(const char *owner)
@@ -561,6 +529,7 @@ static esp_err_t display_service_create_dummy_input_blocker_locked(void)
     lv_obj_clear_flag(s_display.dummy_input_blocker, LV_OBJ_FLAG_SCROLLABLE);
     /* Keep dummy draw touches from reaching the underlying LVGL UI. */
     lv_obj_add_flag(s_display.dummy_input_blocker, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_update_layout(s_display.dummy_input_blocker);
     return ESP_OK;
 }
 
@@ -643,26 +612,80 @@ static lv_display_t *display_service_register_adapter_display(const dev_display_
     } else if (strcmp(lcd_cfg->sub_type, ESP_BOARD_DEVICE_LCD_SUB_TYPE_SPI) == 0 ||
                strcmp(lcd_cfg->sub_type, ESP_BOARD_DEVICE_LCD_SUB_TYPE_I80) == 0 ||
                strcmp(lcd_cfg->sub_type, ESP_BOARD_DEVICE_LCD_SUB_TYPE_PARLIO) == 0) {
+#if defined(CONFIG_DISPLAY_SERVICE_LVGL_TE_SYNC) && CONFIG_DISPLAY_SERVICE_LVGL_TE_SYNC && defined(CONFIG_DISPLAY_SERVICE_TE_GPIO) && CONFIG_DISPLAY_SERVICE_TE_GPIO >= 0 && defined(CONFIG_SPIRAM) && defined(CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUB_SPI_SUPPORT)
+#ifndef ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_HIGH_PERFORMANCE_CONFIG
+#error "CONFIG_DISPLAY_SERVICE_LVGL_TE_SYNC requires esp_lvgl_adapter >= 0.8.0~1"
+#endif
+        if (display_service_uses_lvgl_te_sync(lcd_cfg)) {
+            uint8_t data_lines = lcd_cfg->sub_cfg.spi.io_spi_config.flags.octal_mode ? 8 :
+                                 (lcd_cfg->sub_cfg.spi.io_spi_config.flags.quad_mode ? 4 : 1);
+            uint8_t bpp = lcd_cfg->bits_per_pixel ? (uint8_t)lcd_cfg->bits_per_pixel : 16;
+            disp_cfg = ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_HIGH_PERFORMANCE_CONFIG(
+                           lcd_handles->panel_handle,
+                           lcd_handles->io_handle,
+                           lcd_cfg->lcd_width,
+                           lcd_cfg->lcd_height,
+                           rotation,
+                           CONFIG_DISPLAY_SERVICE_TE_GPIO,
+                           (uint32_t)lcd_cfg->sub_cfg.spi.io_spi_config.pclk_hz,
+                           data_lines,
+                           bpp);
+            disp_cfg.te_sync.bounce_buffer_enabled = true;
+            disp_cfg.te_sync.bounce_buffer_rows = CONFIG_DISPLAY_SERVICE_LVGL_TE_BOUNCE_ROWS;
+        } else
+#endif
 #ifdef CONFIG_SPIRAM
-        disp_cfg = ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_DEFAULT_CONFIG(lcd_handles->panel_handle,
-                                                                        lcd_handles->io_handle,
-                                                                        lcd_cfg->lcd_width,
-                                                                        lcd_cfg->lcd_height,
-                                                                        rotation);
+        {
+            disp_cfg = ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_DEFAULT_CONFIG(lcd_handles->panel_handle,
+                                                                            lcd_handles->io_handle,
+                                                                            lcd_cfg->lcd_width,
+                                                                            lcd_cfg->lcd_height,
+                                                                            rotation);
+        }
 #else
-        disp_cfg = ESP_LV_ADAPTER_DISPLAY_SPI_WITHOUT_PSRAM_DEFAULT_CONFIG(lcd_handles->panel_handle,
-                                                                           lcd_handles->io_handle,
-                                                                           lcd_cfg->lcd_width,
-                                                                           lcd_cfg->lcd_height,
-                                                                           rotation);
+        {
+            disp_cfg = ESP_LV_ADAPTER_DISPLAY_SPI_WITHOUT_PSRAM_DEFAULT_CONFIG(lcd_handles->panel_handle,
+                                                                               lcd_handles->io_handle,
+                                                                               lcd_cfg->lcd_width,
+                                                                               lcd_cfg->lcd_height,
+                                                                               rotation);
+        }
 #endif
     } else {
         ESP_LOGE(TAG, "unsupported LCD sub_type: %s", lcd_cfg->sub_type ? lcd_cfg->sub_type : "(null)");
         return NULL;
     }
-    if (buffer_lines > 0 && buffer_lines <= lcd_cfg->lcd_height) {
+    if ((disp_cfg.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE ||
+            disp_cfg.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL ||
+            disp_cfg.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL) &&
+            buffer_lines > 0 && buffer_lines <= lcd_cfg->lcd_height) {
         disp_cfg.profile.buffer_height = (uint16_t)buffer_lines;
     }
+    bool switched_to_internal = false;
+#ifdef CONFIG_SPIRAM
+    if (disp_cfg.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE &&
+            disp_cfg.profile.interface == ESP_LV_ADAPTER_PANEL_IF_OTHER &&
+            disp_cfg.profile.use_psram &&
+            disp_cfg.profile.require_double_buffer) {
+        size_t bytes_per_px = lcd_cfg->bits_per_pixel > 0 ? (size_t)((lcd_cfg->bits_per_pixel + 7U) / 8U) : 2U;
+        uint64_t raw_bytes_u64 = (uint64_t)lcd_cfg->lcd_width * disp_cfg.profile.buffer_height * bytes_per_px;
+        if (raw_bytes_u64 <= DISPLAY_SERVICE_INTERNAL_DRAW_BUF_MAX_TOTAL_BYTES) {
+            size_t raw_bytes = (size_t)raw_bytes_u64;
+            size_t aligned_buf_bytes = (raw_bytes + DISPLAY_SERVICE_DRAW_BUF_ALIGN_BYTES - 1U) &
+                                       ~(DISPLAY_SERVICE_DRAW_BUF_ALIGN_BYTES - 1U);
+            size_t total_bytes = aligned_buf_bytes * 2U;
+            size_t free_dma = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+            size_t largest_dma = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+            /* Keep SPI partial draw buffers in internal DMA RAM when headroom permits to avoid PSRAM bounce copies and cache contention. */
+            if (total_bytes <= DISPLAY_SERVICE_INTERNAL_DRAW_BUF_MAX_TOTAL_BYTES &&
+                    free_dma >= total_bytes + DISPLAY_SERVICE_INTERNAL_DMA_HEADROOM_BYTES &&
+                    largest_dma >= total_bytes + DISPLAY_SERVICE_DRAW_BUF_LARGEST_MARGIN_BYTES) {
+                disp_cfg.profile.use_psram = false;
+                switched_to_internal = true;
+            }
+        }
+    }
+#endif
     /* Serial and parallel IO panels keep the default tear mode and never switch framebuffers. */
     bool raw_frames = rotation == ESP_LV_ADAPTER_ROTATE_0 && !s_display.raw_rgb565_swap &&
                       (disp_cfg.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL ||
@@ -671,34 +694,59 @@ static lv_display_t *display_service_register_adapter_display(const dev_display_
                        strcmp(lcd_cfg->sub_type, ESP_BOARD_DEVICE_LCD_SUB_TYPE_RGB) == 0 ||
                        strcmp(lcd_cfg->sub_type, ESP_BOARD_DEVICE_LCD_SUB_TYPE_RGB_3WIRE_SPI) == 0);
     s_display.info.raw_frame_count = raw_frames ? esp_lv_adapter_get_required_frame_buffer_count(disp_cfg.tear_avoid_mode, rotation) : 0;
-    ESP_LOGI(TAG, "register LVGL adapter display: sub_type=%s size=%ux%u rotation=%d tear=%d",
+    ESP_LOGI(TAG, "register LVGL adapter display: sub_type=%s size=%ux%u rotation=%d tear=%d buf_lines=%u buf_mem=%s",
              lcd_cfg->sub_type, lcd_cfg->lcd_width, lcd_cfg->lcd_height,
-             (int)rotation, (int)disp_cfg.tear_avoid_mode);
-    return esp_lv_adapter_register_display(&disp_cfg);
+             (int)rotation, (int)disp_cfg.tear_avoid_mode,
+             (unsigned)disp_cfg.profile.buffer_height,
+             disp_cfg.profile.use_psram ? "psram" : "internal");
+    lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
+    if (!disp && switched_to_internal) {
+        ESP_LOGW(TAG, "internal DMA draw buffer allocation failed, falling back to PSRAM");
+        disp_cfg.profile.use_psram = true;
+        disp = esp_lv_adapter_register_display(&disp_cfg);
+    }
+    return disp;
 }
 
 static bool display_service_publish_touch_snapshot(const esp_lcd_touch_point_data_t *points, uint8_t count)
 {
-    display_service_touch_snapshot_t snapshot = {
+    display_service_touch_snapshot_t raw_snapshot = {
         .count = count < DISPLAY_SERVICE_TOUCH_MAX_POINTS ? count : DISPLAY_SERVICE_TOUCH_MAX_POINTS,
     };
 
-    for (uint8_t i = 0; i < snapshot.count; i++) {
-        snapshot.points[i].id = points[i].track_id;
-        snapshot.points[i].x = points[i].x;
-        snapshot.points[i].y = points[i].y;
+    for (uint8_t i = 0; i < raw_snapshot.count; i++) {
+        raw_snapshot.points[i].id = points[i].track_id;
+        raw_snapshot.points[i].x = points[i].x;
+        raw_snapshot.points[i].y = points[i].y;
     }
     struct display_service_session_t *session = display_service_active_exclusive_session();
     int32_t display_width = s_display.display != NULL ? lv_display_get_horizontal_resolution(s_display.display) : 0;
     int32_t display_height = s_display.display != NULL ? lv_display_get_vertical_resolution(s_display.display) : 0;
-    bool captured = display_service_process_exit_gesture(session, &snapshot, display_width, display_height);
-    if (captured) {
-        snapshot.count = 0;
+    bool exit_enabled = session != NULL && session->exit_request_cb != NULL;
+    display_service_input_result_t result = {0};
+    display_service_input_process(&s_display.input, exit_enabled, display_width, display_height,
+                                  &raw_snapshot, &result);
+    if (result.request_exit) {
+        /* Cancel any pressed app widget before LVGL sees the synthetic release frame. */
+        display_service_cancel_pointer_indevs_locked();
     }
 
-    s_display.touch_snapshot = snapshot;
+    s_display.touch_snapshot = result.snapshot;
     display_service_notify_touch_observers(&s_display.touch_snapshot);
-    return captured;
+    if (result.request_exit && display_service_session_valid_unlocked(session) &&
+            session->exit_request_cb != NULL) {
+        ESP_LOGI(TAG, "display shell exit gesture: owner=%s", session->owner_name);
+        session->exit_request_cb(session, session->cleanup_user_ctx);
+    }
+    return result.suppress_touch;
+}
+
+static void display_service_publish_touch_error(void)
+{
+    display_service_input_result_t result = {0};
+    display_service_input_on_sample_error(&s_display.input, &result);
+    s_display.touch_snapshot = result.snapshot;
+    display_service_notify_touch_observers(&s_display.touch_snapshot);
 }
 
 static esp_err_t display_service_touch_read_cb(esp_lcd_touch_handle_t tp,
@@ -720,7 +768,7 @@ static esp_err_t display_service_touch_read_cb(esp_lcd_touch_handle_t tp,
     }
     if (err != ESP_OK || *count > max_count) {
         ESP_LOGW(TAG, "touch sample failed: %s", esp_err_to_name(err != ESP_OK ? err : ESP_ERR_INVALID_SIZE));
-        (void)display_service_publish_touch_snapshot(NULL, 0);
+        display_service_publish_touch_error();
         return err != ESP_OK ? err : ESP_ERR_INVALID_SIZE;
     }
 
@@ -729,7 +777,7 @@ static esp_err_t display_service_touch_read_cb(esp_lcd_touch_handle_t tp,
             if (points[i].track_id == points[j].track_id) {
                 ESP_LOGW(TAG, "touch sample has duplicate track ID: %u", points[i].track_id);
                 *count = 0;
-                (void)display_service_publish_touch_snapshot(NULL, 0);
+                display_service_publish_touch_error();
                 return ESP_ERR_INVALID_STATE;
             }
         }
@@ -857,7 +905,7 @@ esp_err_t display_service_start(const display_service_config_t *config)
     s_display.adapter_initialized = true;
 
 #if CONFIG_DISPLAY_SERVICE_FLUSH_WAIT_SIGNAL
-    bool use_signal_flush = display_service_supports_flush_signal();
+    bool use_signal_flush = display_service_supports_flush_signal(lcd_cfg);
     if (use_signal_flush) {
         ESP_GOTO_ON_ERROR(esp_lv_adapter_set_default_display_idf_callback_registration_enabled(false),
                           fail, TAG, "take ownership of panel callbacks failed");
@@ -890,7 +938,7 @@ esp_err_t display_service_start(const display_service_config_t *config)
     }
 
 #if DISPLAY_SERVICE_RAW_TE_ENABLED
-    ESP_GOTO_ON_ERROR(display_service_raw_te_create(CONFIG_DISPLAY_SERVICE_RAW_TE_GPIO, s_display.info.height,
+    ESP_GOTO_ON_ERROR(display_service_raw_te_create(CONFIG_DISPLAY_SERVICE_TE_GPIO, s_display.info.height,
                                                     &s_display.raw_te),
                       fail, TAG, "init RAW TE sync failed");
 #endif
@@ -919,6 +967,7 @@ void display_service_stop(void)
 #endif
     if (s_display.adapter_initialized && display_service_lock() == ESP_OK) {
         s_display.started = false;
+        display_service_input_reset(&s_display.input);
         display_service_delete_dummy_input_blocker_locked();
         display_service_clear_scene_locked();
         memset(s_display.clients, 0, sizeof(s_display.clients));
@@ -968,6 +1017,7 @@ void display_service_stop(void)
     s_display.touch = NULL;
     memset(&s_display.info, 0, sizeof(s_display.info));
     memset(&s_display.touch_snapshot, 0, sizeof(s_display.touch_snapshot));
+    display_service_input_reset(&s_display.input);
     s_display.dummy_owner = NULL;
     memset(s_display.touch_observers, 0, sizeof(s_display.touch_observers));
     s_display.state_observer_cb = NULL;
@@ -1354,6 +1404,9 @@ static esp_err_t display_service_scene_acquire_ex(const display_service_scene_co
                 (config->owner_name && config->owner_name[0]) ? config->owner_name : "scene",
                 sizeof(s_display.scene_owner_name));
     }
+    if (acquired) {
+        display_service_input_on_exclusive_enter(&s_display.input);
+    }
     display_service_unlock();
     if (acquired) {
         display_service_notify_state_observer(DISPLAY_SERVICE_STATE_EVENT_EXCLUSIVE_LVGL_ENTERED);
@@ -1395,6 +1448,9 @@ static esp_err_t display_service_scene_release_internal(void *owner_ctx,
     ESP_RETURN_ON_ERROR(display_service_lock(), TAG, "lock failed");
     if (s_display.scene_owner == owner_ctx) {
         released = true;
+        if (display_service_input_on_exclusive_exit(&s_display.input)) {
+            display_service_cancel_pointer_indevs_locked();
+        }
         if ((s_display.scene_flags & DISPLAY_SERVICE_SCENE_FLAG_RESTORE_DEFAULT_ON_RELEASE) &&
                 s_display.default_screen != NULL) {
             lv_screen_load(s_display.default_screen);
@@ -1464,9 +1520,6 @@ static esp_err_t display_service_enter_dummy_draw(const char *owner)
         ret = display_service_create_dummy_input_blocker_locked();
     }
 #if DISPLAY_SERVICE_RAW_TE_ENABLED
-    if (ret == ESP_OK && s_display.raw_te == NULL) {
-        ret = display_service_raw_te_create(CONFIG_DISPLAY_SERVICE_RAW_TE_GPIO, s_display.info.height, &s_display.raw_te);
-    }
     if (ret == ESP_OK) {
         ret = display_service_raw_te_start(s_display.raw_te);
     }
@@ -1477,6 +1530,7 @@ static esp_err_t display_service_enter_dummy_draw(const char *owner)
     if (ret == ESP_OK) {
         s_display.dummy_owner = owner;
         s_display.dummy_draw_enabled = true;
+        display_service_input_on_exclusive_enter(&s_display.input);
         entered = true;
         ESP_LOGI(TAG, "dummy draw entered: owner=%s", owner);
     } else {
@@ -1520,6 +1574,9 @@ static esp_err_t display_service_exit_dummy_draw(const char *owner)
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "restore panel visibility failed: %s", esp_err_to_name(ret));
         ret = ESP_OK; /* Best effort: RAW ownership must still be released */
+    }
+    if (display_service_input_on_exclusive_exit(&s_display.input)) {
+        display_service_cancel_pointer_indevs_locked();
     }
     display_service_delete_dummy_input_blocker_locked();
     if (s_display.display != NULL) {
